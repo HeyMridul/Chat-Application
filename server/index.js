@@ -12,6 +12,35 @@ const app = express();
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
 
+/** In-memory rooms (assignment) */
+const rooms = new Map();
+
+function sanitizeText(value, { maxLen = 4000 } = {}) {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function sanitizeUsername(value) {
+  return sanitizeText(value, { maxLen: 32 }) || 'Anonymous';
+}
+
+app.post('/api/rooms', (req, res) => {
+  const name = sanitizeText(req.body?.name, { maxLen: 50 });
+  if (!name) return res.status(400).json({ error: 'name required' });
+
+  const id = uuid();
+  const now = Date.now();
+  rooms.set(id, { id, name, createdAt: now, messages: [] });
+  res.json({ id, name });
+});
+
+app.get('/api/rooms', (_req, res) => {
+  const list = [...rooms.values()]
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((r) => ({ id: r.id, name: r.name }));
+  res.json(list);
+});
+
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: true, credentials: true },
@@ -263,17 +292,18 @@ app.get('/api/conversations/:id/messages', authMiddleware, (req, res) => {
 
 io.use((socket, next) => {
   const token = socket.handshake.auth?.token;
-  const userId = token ? verifyToken(token) : null;
-  if (!userId) {
-    return next(new Error('Unauthorized'));
+  if (token) {
+    const userId = verifyToken(token);
+    if (userId) socket.userId = userId;
   }
-  socket.userId = userId;
+  // Rooms chat is allowed without JWT; conversation chat requires JWT.
+  socket.userId = socket.userId ?? null;
   next();
 });
 
 io.on('connection', (socket) => {
   socket.on('join', ({ conversationId }) => {
-    if (!conversationId || !memberOfConv(conversationId, socket.userId)) return;
+    if (!conversationId || !socket.userId || !memberOfConv(conversationId, socket.userId)) return;
     socket.join(`conv:${conversationId}`);
   });
 
@@ -282,7 +312,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('message', ({ conversationId, body }) => {
-    if (!conversationId || !body?.trim()) return;
+    if (!conversationId || !socket.userId || !body?.trim()) return;
     if (!memberOfConv(conversationId, socket.userId)) return;
 
     const msgId = uuid();
@@ -308,14 +338,66 @@ io.on('connection', (socket) => {
 
     io.to(`conv:${conversationId}`).emit('message', payload);
   });
+
+  // ----- Assignment: Rooms chat (in-memory) -----
+  socket.on('join', ({ roomId, username }) => {
+    if (!roomId) return;
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const cleanUsername = sanitizeUsername(username);
+
+    socket.data.rooms = socket.data.rooms ?? {};
+    socket.data.rooms[roomId] = cleanUsername;
+
+    socket.join(`room:${roomId}`);
+    socket.emit('room:history', { roomId, messages: room.messages });
+  });
+
+  socket.on('message', ({ roomId, body, username }) => {
+    if (!roomId || !body?.trim()) return;
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const cleanUsername = sanitizeUsername(username ?? socket.data.rooms?.[roomId]);
+    const msgId = uuid();
+    const now = Date.now();
+    const trimmed = body.trim().slice(0, 8000);
+
+    const payload = {
+      id: msgId,
+      roomId,
+      body: trimmed,
+      createdAt: now,
+      username: cleanUsername,
+    };
+
+    room.messages.push(payload);
+    if (room.messages.length > 500) room.messages.shift();
+
+    io.to(`room:${roomId}`).emit('message', payload);
+  });
+
+  socket.on('typing', ({ roomId, isTyping, username }) => {
+    if (!roomId) return;
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const cleanUsername = sanitizeUsername(username ?? socket.data.rooms?.[roomId]);
+    socket.to(`room:${roomId}`).emit('typing', {
+      roomId,
+      username: cleanUsername,
+      isTyping: !!isTyping,
+    });
+  });
 });
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 if (process.env.NODE_ENV === 'production') {
-  const clientDist = join(__dirname, '..', 'client', 'dist');
-  app.use(express.static(clientDist));
+  const webDist = join(__dirname, '..', 'web', 'dist');
+  app.use(express.static(webDist));
   app.get(/^(?!\/api\/)(?!\/socket\.io).*/, (_req, res) => {
-    res.sendFile(join(clientDist, 'index.html'));
+    res.sendFile(join(webDist, 'index.html'));
   });
 }
 
