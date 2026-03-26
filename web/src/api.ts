@@ -97,3 +97,32 @@ export type MessageRow = {
 export async function fetchMessages(conversationId: string): Promise<MessageRow[]> {
   return req(`/api/conversations/${conversationId}/messages`);
 }
+
+// ----- Assignment: Rooms API -----
+export type RoomRow = { id: string; name: string };
+
+export type RoomMessageRow = {
+  id: string;
+  roomId: string;
+  body: string;
+  createdAt: number;
+  username: string;
+};
+
+export async function fetchRooms(): Promise<RoomRow[]> {
+  const res = await fetch('/api/rooms');
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error || res.statusText);
+  return data as RoomRow[];
+}
+
+export async function createRoom(name: string): Promise<RoomRow> {
+  const res = await fetch('/api/rooms', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error || res.statusText);
+  return data as RoomRow;
+}
